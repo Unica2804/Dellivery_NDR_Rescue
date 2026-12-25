@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}{{ brand }} · Delivery chat{% endblock %}
+{% block content %}
+<div class="mx-auto flex h-screen max-w-2xl flex-col bg-[#ECE5DD] shadow-xl">
+  <header class="flex items-center gap-3 bg-[#075E54] px-4 py-3 text-white">
+    <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#25D366] text-base font-bold">
+      {{ (brand or "D")[0]|upper }}
+    </div>
+    <div class="min-w-0 flex-1">
+      <div class="truncate text-sm font-semibold">{{ brand }}</div>
+      <div class="truncate text-xs text-white/80">AWB {{ conversation.awb }}</div>
+    </div>
+    <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold {{ status_class(shipment.status) }}">
+      {{ shipment.status }}
+    </span>
+  </header>
+
+  <div id="chat-messages"
+       class="flex-1 space-y-1 overflow-y-auto p-4"
+       hx-get="/chat/{{ conversation.id }}/messages"
+       hx-trigger="every 2s"
+       hx-swap="innerHTML">
+    {% include "partials/messages.html" %}
+  </div>
+
+  <form class="flex items-center gap-2 border-t border-slate-200 bg-white p-3"
+        hx-post="/chat/{{ conversation.id }}/messages"
+        hx-target="#chat-messages"
+        hx-swap="innerHTML"
+        hx-on::after-request="if(event.detail.successful) this.reset()">
+    <input name="text" type="text" autocomplete="off" required
+           placeholder="Type a message..."
+           class="min-w-0 flex-1 rounded-full border border-slate-300 px-4 py-2 text-sm focus:border-[#25D366] focus:outline-none">
+    <button type="submit"
+            class="shrink-0 rounded-full bg-[#25D366] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1ebe5a]">
+      Send
+    </button>
+  </form>
+</div>
+{% endblock %}

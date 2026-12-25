@@ -1,0 +1,20 @@
+<div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+  <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Contacted</div>
+  <div class="mt-1 text-2xl font-bold text-slate-900">{{ metrics.contacted }}</div>
+  <div class="mt-0.5 text-[10px] text-slate-400">Shipments with a conversation</div>
+</div>
+<div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+  <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Resolved</div>
+  <div class="mt-1 text-2xl font-bold text-slate-900">{{ metrics.resolved }}</div>
+  <div class="mt-0.5 text-[10px] text-slate-400">Rescheduled · Address · Prepaid · RTO</div>
+</div>
+<div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+  <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Rescued %</div>
+  <div class="mt-1 text-2xl font-bold text-emerald-600">{{ metrics.rescued_pct }}%</div>
+  <div class="mt-0.5 text-[10px] text-slate-400">Rescued / Contacted</div>
+</div>
+<div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+  <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Avg / Median Time to Resolve</div>
+  <div class="mt-1 text-2xl font-bold text-slate-900">{{ metrics.avg_time }}</div>
+  <div class="mt-0.5 text-[10px] text-slate-400">Avg · Median {{ metrics.median_time }}</div>
+</div>

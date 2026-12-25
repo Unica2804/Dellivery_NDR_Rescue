@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Dellivery{% endblock %}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <style>
+    [hx-swap] { scroll-behavior: smooth; }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900 antialiased">
+{% block content %}{% endblock %}
+<script>
+  function scrollChatToBottom(el) {
+    if (el) el.scrollTop = el.scrollHeight;
+  }
+  function maybeScroll(target) {
+    if (!target) return;
+    if (target.id === "chat-messages" || target.id === "ops-messages") {
+      scrollChatToBottom(target);
+    }
+  }
+  document.addEventListener("htmx:afterSwap", function (evt) {
+    maybeScroll(evt.target);
+  });
+  document.addEventListener("htmx:afterSettle", function (evt) {
+    maybeScroll(evt.target);
+  });
+  window.addEventListener("DOMContentLoaded", function () {
+    scrollChatToBottom(document.getElementById("chat-messages"));
+    scrollChatToBottom(document.getElementById("ops-messages"));
+  });
+</script>
+</body>
+</html>

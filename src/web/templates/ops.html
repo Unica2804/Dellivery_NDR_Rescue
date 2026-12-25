@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Dellivery Ops Console{% endblock %}
+{% block content %}
+<div class="min-h-screen">
+  <header class="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-3">
+    <div>
+      <h1 class="text-lg font-bold text-slate-900">Dellivery Ops Console</h1>
+      <p class="text-xs text-slate-500">NDR rescue · live queue</p>
+    </div>
+    <a href="/ops" class="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+      Refresh
+    </a>
+  </header>
+
+  <section id="metrics"
+           class="grid grid-cols-2 gap-3 p-4 lg:grid-cols-4"
+           hx-get="/ops/partials/metrics"
+           hx-trigger="every 5s"
+           hx-swap="innerHTML">
+    {% include "partials/metrics.html" %}
+  </section>
+
+  <main class="flex flex-col gap-4 px-4 pb-4 lg:flex-row">
+    <aside class="w-full lg:w-1/2 lg:max-w-xl">
+      <form class="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-white p-3 shadow-sm"
+            hx-get="/ops/partials/queue"
+            hx-trigger="change, keyup delay:300ms, every 5s"
+            hx-target="#shipment-queue"
+            hx-swap="innerHTML">
+        <select name="status"
+                class="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700 focus:border-indigo-500 focus:outline-none">
+          <option value="">All statuses</option>
+          {% for s in statuses %}
+          <option value="{{ s }}" {% if filters.status == s %}selected{% endif %}>{{ s }}</option>
+          {% endfor %}
+        </select>
+        <select name="reason"
+                class="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700 focus:border-indigo-500 focus:outline-none">
+          <option value="">All failure reasons</option>
+          {% for r in reasons %}
+          <option value="{{ r }}" {% if filters.reason == r %}selected{% endif %}>{{ r }}</option>
+          {% endfor %}
+        </select>
+        <select name="brand"
+                class="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700 focus:border-indigo-500 focus:outline-none">
+          <option value="">All brands</option>
+          {% for b in brands %}
+          <option value="{{ b }}" {% if filters.brand == b %}selected{% endif %}>{{ b }}</option>
+          {% endfor %}
+        </select>
+        <input name="q" type="text" value="{{ filters.q }}" autocomplete="off"
+               placeholder="Search AWB..."
+               class="rounded-md border border-slate-300 px-2 py-1.5 text-xs text-slate-700 focus:border-indigo-500 focus:outline-none">
+      </form>
+
+      <div id="shipment-queue">
+        {% include "partials/queue.html" %}
+      </div>
+    </aside>
+
+    <section id="shipment-detail" class="min-w-0 flex-1">
+      <div class="rounded-lg border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+        Select a shipment from the queue to view the conversation and timeline.
+      </div>
+    </section>
+  </main>
+</div>
+{% endblock %}

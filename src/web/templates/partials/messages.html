@@ -1,0 +1,16 @@
+{% for msg in messages %}
+  {% set is_customer = msg.sender == "customer" %}
+  <div class="mb-2 flex {{ 'justify-end' if is_customer else 'justify-start' }}">
+    <div class="max-w-[80%] rounded-lg px-3 py-2 text-sm shadow-sm {{ 'bg-[#DCF8C6] text-slate-900' if is_customer else ('bg-indigo-100 text-slate-900' if msg.sender == 'human_ops' else 'bg-white text-slate-900') }}">
+      {% if not is_customer %}
+      <div class="mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+        {{ "Ops Agent" if msg.sender == "human_ops" else "Assistant" }}
+      </div>
+      {% endif %}
+      <div class="whitespace-pre-wrap break-words">{{ msg.text }}</div>
+      <div class="mt-1 text-right text-[10px] text-slate-400">{{ msg.created_at|ist }}</div>
+    </div>
+  </div>
+{% else %}
+  <div class="py-10 text-center text-sm text-slate-400">No messages yet.</div>
+{% endfor %}
