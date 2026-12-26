@@ -13,16 +13,12 @@ ops console.
 
 | Surface | URL |
 |---|---|
-| Base URL | `https://dellivery-system.vercel.app` |
-| Ops console | `https://dellivery-system.vercel.app/ops` |
-| Customer chat (example) | `https://dellivery-system.vercel.app/chat/<conversation_id>` |
-| Eval hooks | `POST https://dellivery-system.vercel.app/api/eval/conversations` and `POST .../api/eval/conversations/{id}/messages` |
-| Health | `https://dellivery-system.vercel.app/health` |
+| Base URL | `https://delliverysystem.vercel.app` |
+| Ops console | `https://delliverysystem.vercel.app/ops` |
+| Customer chat (live example) | `https://delliverysystem.vercel.app/chat/b80c8bcb-ba42-45e3-9744-f25f01de729f` |
+| Eval hooks | `POST https://delliverysystem.vercel.app/api/eval/conversations` and `POST .../api/eval/conversations/{id}/messages` |
+| Health | `https://delliverysystem.vercel.app/health` (`{"ok":true,"eval_hooks":true}`) |
 | Public repo | https://github.com/Unica2804/Dellivery_NDR_Rescue |
-
-> The deployed URL is confirmed by the live smoke test below; if Vercel assigns
-> a suffixed domain (e.g. `dellivery-system-<hash>.vercel.app`), that URL is
-> authoritative.
 
 ## Eval harness results (300 gold conversations)
 
@@ -107,4 +103,22 @@ automated grading), `TMS_SHARED_LIMITER=true` (Vercel), `DB_POOL=null`
 
 ## Live smoke test (Part 5)
 
-*To be filled after production deployment.*
+Run against `https://delliverysystem.vercel.app` with a fresh TMS sandbox tenant
+key and real AWBs from `GET /v1/ndr`:
+
+| Check | Result |
+|---|---|
+| `/health` | 200 `{"ok": true, "eval_hooks": true}` |
+| `/ops`, `/ops/partials/metrics`, `/ops/partials/queue` | 200; dashboard loads in ~1.1s, showing all 2,000 NDRs and filters |
+| `POST /api/eval/conversations` (fresh tenant key) | 200 with `conversation_id` and reason-aware opening message |
+| Hinglish turn 1 → turn 2 confirmation | Hinglish Sunday→Monday proposal, then confirmation in 0.98s |
+| Real TMS shipment check (`GET /v1/shipments/{awb}`) | `NDR` → `REATTEMPT_SCHEDULED`, `{"date":"2026-12-28","slot":"morning"}`, exactly one `REATTEMPT_SCHEDULED` timeline entry |
+| Tamil turn 1 → turn 2 confirmation | Tamil script reply + real TMS `REATTEMPT_SCHEDULED` write-back |
+| `/ops/shipments/{awb}` | Shows conversation, `TMS_WRITE_OK`, full masked timeline, chat link |
+| Human takeover → ops reply → customer chat | `HUMAN_TAKEOVER_ENABLED`, AI silent, `HUMAN_MSG_SENT` visible in `/chat/{id}` |
+
+Deployment notes: Vercel Python runtime via `[tool.vercel] entrypoint = "src.api.app:app"`,
+`maxDuration: 60`, `excludeFiles` for `data/` and `tests/`, and an hourly-style
+reminder cron exposed on **GET** `/api/cron/reminders` (set to once daily
+`0 12 * * *` because the Hobby plan permits one cron run per day; the agent
+still sends at most one reminder per conversation).
