@@ -9,10 +9,17 @@ wheels/
 # Virtual environments
 .venv
 
-# Secrets
+# Secrets & local deployment metadata
 .env
+.env.local
+.vercel/
 
 # Node (Neon CLI artifacts)
 node_modules/
 .neon
 node_modules/
+
+# Notes
+note.md
+.vercel
+.env*

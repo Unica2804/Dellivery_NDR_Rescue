@@ -9,7 +9,7 @@ from src.agent.reminders import send_due_reminders
 router = APIRouter(prefix="/api/cron", tags=["cron"])
 
 
-@router.post("/reminders")
+@router.api_route("/reminders", methods=["GET", "POST"])
 async def reminders(request: Request, sla_minutes: int | None = Query(default=None)):
     factory = request.app.state.session_factory
     if factory is None:

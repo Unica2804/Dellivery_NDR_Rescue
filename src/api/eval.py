@@ -9,7 +9,9 @@ and awaits the idempotent TMS write-back before returning.
 
 from __future__ import annotations
 
+import asyncio
 import os
+import time
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request
@@ -46,11 +48,40 @@ def _factory(app):
 def _tms_client(request: Request, api_key: str) -> TMSClient:
     base_url = os.environ.get("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net")
     transport = getattr(request.app.state, "tms_transport", None)
-    return TMSClient(base_url, api_key, transport=transport)
+    limiter = None
+    if transport is None and os.environ.get("TMS_SHARED_LIMITER", "").lower() in {"1", "true", "yes"}:
+        from src.db.rate_limit import DatabaseRateLimiter
+        limiter = getattr(request.app.state, "shared_tms_limiter", None)
+        if limiter is None:
+            limiter = DatabaseRateLimiter(_factory(request.app))
+            request.app.state.shared_tms_limiter = limiter
+    return TMSClient(base_url, api_key, transport=transport, rate_limiter=limiter)
 
 
 def _llm(request: Request):
     return request.app.state.llm
+
+
+async def get_ndr_cached(request: Request, api_key: str, awb: str) -> dict | None:
+    """Cache the NDR per (api_key, awb) for 120s; the TMS is rate-limited to
+    30 req/min and flaky, and the NDR payload rarely changes mid-conversation."""
+    cache = getattr(request.app.state, "ndr_cache", None)
+    if cache is None:
+        cache = request.app.state.ndr_cache = {}
+    key = (api_key, awb)
+    now = time.monotonic()
+    entry = cache.get(key)
+    if entry is not None and entry[0] > now:
+        return entry[1]
+    lock = cache.setdefault("__lock__", asyncio.Lock())
+    async with lock:
+        entry = cache.get(key)
+        if entry is not None and entry[0] > now:
+            return entry[1]
+        async with _tms_client(request, api_key) as client:
+            ndr = await fetch_ndr(client, awb)
+        cache[key] = (now + 120.0, ndr)
+        return ndr
 
 
 async def fetch_ndr(client: TMSClient, awb: str) -> dict | None:
@@ -96,8 +127,7 @@ async def upsert_shipment(db: AsyncSession, ndr: dict) -> Shipment:
 @router.post("/conversations")
 async def start_conversation(req: StartConversationRequest, request: Request):
     factory = _factory(request.app)
-    async with _tms_client(request, req.tms_api_key) as client:
-        ndr = await fetch_ndr(client, req.awb)
+    ndr = await get_ndr_cached(request, req.tms_api_key, req.awb)
     if ndr is None:
         raise HTTPException(404, f"AWB {req.awb} not found in TMS")
 
@@ -147,13 +177,12 @@ async def post_message(conversation_id: str, req: IncomingMessageRequest, reques
             raise HTTPException(404, "shipment not found")
         api_key = conv.tms_api_key or os.environ.get("TMS_API_KEY", "")
 
-        async with _tms_client(request, api_key) as client:
-            writer = IdempotentWriter(client, factory)
+        try:
+            ndr = await get_ndr_cached(request, api_key, conv.awb)
+        except HTTPException:
             ndr = None
-            try:
-                ndr = await fetch_ndr(client, conv.awb)
-            except HTTPException:
-                ndr = None
+        async with _tms_client(request, api_key) as client:
+            writer = IdempotentWriter(client, db=db, shipment_exists=True)
             result = await run_turn(
                 db, conv, shipment, req.text,
                 llm=_llm(request),

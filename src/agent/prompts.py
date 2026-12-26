@@ -108,6 +108,8 @@ def build_system_prompt(context: dict, *, now: datetime | None = None) -> str:
         f"- Payment mode: {context.get('payment_mode') or 'COD'}",
         f"- Current status: {context.get('status') or 'OPEN'}",
         f"- Current address on file: {context.get('masked_address') or 'not available'}",
+        f"- PENDING PROPOSAL awaiting confirmation: {context.get('pending_proposal') or 'none'}",
+        f"- LAST ASSISTANT MESSAGE: {context.get('last_agent_text') or 'none'}",
         "",
         "PLACEHOLDERS: [CUSTOMER_NAME], [PHONE], [CURRENT_ADDRESS], [EMAIL]. You may use these placeholders; the system restores them for the customer.",
         "",
@@ -134,5 +136,56 @@ def build_system_prompt(context: dict, *, now: datetime | None = None) -> str:
         "- Reply only with JSON matching the schema: detected_language, reply_text, outcome{action,new_slot,new_address,new_pincode,landmark,confirmed_by_customer}, escalate_to_human.",
         "- Set escalate_to_human=true only when the customer asks for a human or you cannot help safely.",
         "- reply_text must be one short, friendly, clear message (max ~60 words). Do not mention internal IDs, AWB, or that you are an AI/LLM.",
+        "- ADAPT to the customer's exact phrasing and context: echo the day/slot, address, landmark or pincode they gave, answer briefly, and ask one clear question. Never repeat the opening template verbatim.",
     ]
     return "\n".join(lines)
+
+
+_FALLBACK_BY_REASON: dict[str, dict[str, str]] = {
+    "CUSTOMER_NOT_REACHABLE": {
+        "en": "Thanks for your reply. Could you tell me a day and time slot that works for you?",
+        "hi": "जवाब के लिए धन्यवाद। कृपया बताएं कौन सा दिन और समय आपके लिए ठीक रहेगा?",
+        "hinglish": "Aapke reply ke liye shukriya. Kya aap bata sakte hain kaunsa din aur time slot aapko theek rahega?",
+        "ta": "உங்கள் பதிலுக்கு நன்றி. எந்த நாள் மற்றும் நேரத்தை நீங்கள் விரும்புகிறீர்கள்?",
+    },
+    "FUTURE_DELIVERY_REQUESTED": {
+        "en": "Could you tell me which day and time slot works best for you?",
+        "hi": "कृपया बताएं कौन सा दिन और समय आपके लिए ठीक रहेगा?",
+        "hinglish": "Kya aap bata sakte hain kaunsa din aur time slot aapko theek rahega?",
+        "ta": "எந்த நாள் மற்றும் நேரத்தை நீங்கள் விரும்புகிறீர்கள்?",
+    },
+    "ADDRESS_ISSUE": {
+        "en": "Could you share the corrected house/flat number, a nearby landmark, and the 6-digit pincode?",
+        "hi": "कृपया सही मकान/फ्लैट नंबर, पास का लैंडमार्क और 6 अंकों का पिनकोड बताएं?",
+        "hinglish": "Kya aap sahi house/flat number, paas ka landmark aur 6-digit pincode bata sakte hain?",
+        "ta": "சரியான வீட்டு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடை சொல்லுங்கள்?",
+    },
+    "COD_NOT_READY": {
+        "en": "Would you like to pay online instead, or choose a new delivery slot?",
+        "hi": "क्या आप ऑनलाइन भुगतान करना चाहेंगे, या नया डिलीवरी समय चुनेंगे?",
+        "hinglish": "Kya aap online payment karna chahenge, ya naya delivery slot chunenge?",
+        "ta": "ஆன்லைனில் பணம் செலுத்த விரும்புகிறீர்களா, அல்லது புதிய டெலிவரி நேரம் தேர்வு செய்கிறீர்களா?",
+    },
+    "CUSTOMER_REFUSED": {
+        "en": "Would you like a new delivery slot, to pay online instead of cash, or to cancel the order?",
+        "hi": "क्या आप नया डिलीवरी समय, नकद की जगह ऑनलाइन भुगतान, या ऑर्डर रद्द करना चाहते हैं?",
+        "hinglish": "Kya aap naya delivery slot, cash ki jagah online payment, ya order cancel karna chahte hain?",
+        "ta": "புதிய டெலிவரி நேரம், ரொக்கத்திற்கு பதிலாக ஆன்லைன் பணம், அல்லது ஆர்டரை ரத்து செய்ய விரும்புகிறீர்களா?",
+    },
+}
+
+
+def contextual_fallback(failure_reason: str | None, language: str | None) -> str:
+    """A language-appropriate retry ask when the LLM produces no usable reply.
+
+    Stays deterministic and PII-free; the caller is expected to have masked
+    history already. Mirrors the failure-reason openers so the customer
+    gets a reason-aware nudge instead of a generic dead end.
+    """
+    lang = normalize_lang(language)
+    key = _REASONS.get((failure_reason or "").upper(), "DEFAULT")
+    table = _FALLBACK_BY_REASON.get(key)
+    if table is None:
+        return ""
+    return table.get(lang) or table["en"]
+

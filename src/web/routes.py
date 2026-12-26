@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import statistics
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,13 +16,13 @@ from pathlib import Path
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.agent.orchestrator import run_turn
 from src.agent.prompts import opening_message
 from src.agent.validation import IST
-from src.api.eval import fetch_ndr
+from src.api.eval import get_ndr_cached
 from src.db.models import Conversation, Message, Shipment, TimelineEvent
 from src.db.timeline import log_timeline_event
 from src.tms.client import TMSClient, TMSClientError
@@ -107,7 +108,8 @@ def _factory(request: Request):
 def _tms_client(request: Request, api_key: str) -> TMSClient:
     base_url = os.environ.get("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net")
     transport = getattr(request.app.state, "tms_transport", None)
-    return TMSClient(base_url, api_key, transport=transport)
+    limiter = getattr(request.app.state, "shared_tms_limiter", None)
+    return TMSClient(base_url, api_key, transport=transport, rate_limiter=limiter)
 
 
 def _parse_uuid(conversation_id: str) -> uuid.UUID:
@@ -164,93 +166,132 @@ async def _detail_context(request: Request, db: AsyncSession, awb: str) -> dict:
     }
 
 
+# ---- lightweight per-process TTL cache ------------------------------------
+
+
+_CACHE: dict[str, tuple[float, object]] = {}
+
+
+async def _cached(key: str, ttl: float, compute):
+    now = time.monotonic()
+    hit = _CACHE.get(key)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    value = await compute()
+    _CACHE[key] = (now + ttl, value)
+    return value
+
+
+def invalidate_ops_cache() -> None:
+    _CACHE.pop("metrics", None)
+
+
 # ---- metrics ---------------------------------------------------------------
 
+_METRICS_SQL = """
+WITH contacted AS (
+    SELECT awb FROM timeline_events WHERE event_type = 'MSG_SENT'
+    UNION
+    SELECT awb FROM conversations WHERE is_active IS TRUE
+),
+resolved AS (
+    SELECT awb FROM shipments
+    WHERE status IN ('RESCHEDULED','ADDRESS_UPDATED','PREPAID_SWITCHED','RTO_CONFIRMED')
+),
+timings AS (
+    SELECT r.awb,
+           MIN(CASE WHEN e.event_type = 'CONVERSATION_STARTED' THEN e.created_at END) AS started,
+           MIN(CASE WHEN e.event_type = 'MSG_SENT' THEN e.created_at END) AS first_msg,
+           MIN(CASE WHEN e.event_type = 'TMS_WRITE_OK' THEN e.created_at END) AS wrote
+    FROM resolved r
+    LEFT JOIN timeline_events e ON e.awb = r.awb
+    GROUP BY r.awb
+),
+durations AS (
+    SELECT GREATEST(wrote - COALESCE(started, first_msg), INTERVAL '0') AS span
+    FROM timings
+    WHERE wrote IS NOT NULL AND COALESCE(started, first_msg) IS NOT NULL
+)
+SELECT
+    (SELECT count(*) FROM contacted),
+    (SELECT count(*) FROM resolved),
+    (SELECT count(*) FROM shipments WHERE status IN ('RESCHEDULED','ADDRESS_UPDATED','PREPAID_SWITCHED')),
+    (SELECT avg(EXTRACT(EPOCH FROM span)) FROM durations),
+    (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM span)) FROM durations)
+"""
 
-async def _compute_metrics(db: AsyncSession) -> dict:
-    msg_awbs = set(
-        (
-            await db.execute(
+
+async def _compute_metrics_uncached(db: AsyncSession) -> dict:
+    # One SQL round-trip on Postgres (metrics previously ran 4 queries over
+    # every resolved row and its timeline — ~15s against Neon).
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        contacted, resolved, rescued, avg_seconds, median_seconds = (
+            await db.execute(text(_METRICS_SQL))
+        ).one()
+    else:
+        # Portable fallback (SQLite in unit tests).
+        contacted = await db.scalar(
+            select(func.count()).select_from(
                 select(TimelineEvent.awb)
                 .where(TimelineEvent.event_type == "MSG_SENT")
-                .distinct()
+                .union(select(Conversation.awb).where(Conversation.is_active.is_(True)))
+                .subquery()
             )
-        ).scalars()
-    )
-    conv_awbs = set(
-        (
+        ) or 0
+        status_rows = (
             await db.execute(
-                select(Conversation.awb)
-                .where(Conversation.is_active.is_(True))
-                .distinct()
-            )
-        ).scalars()
-    )
-    contacted = len(msg_awbs | conv_awbs)
-
-    status_rows = (
-        await db.execute(
-            select(Shipment.status, func.count())
-            .where(Shipment.status.in_(RESOLVED_STATUSES))
-            .group_by(Shipment.status)
-        )
-    ).all()
-    counts = {status: count for status, count in status_rows}
-    resolved = sum(counts.values())
-    rescued = sum(counts.get(s, 0) for s in RESCUED_STATUSES)
-    rescued_pct = round((rescued / contacted) * 100, 1) if contacted else 0.0
-
-    resolved_rows = (
-        await db.execute(
-            select(Shipment.awb, Shipment.created_at, Shipment.updated_at).where(
-                Shipment.status.in_(RESOLVED_STATUSES)
-            )
-        )
-    ).all()
-    durations: list[float] = []
-    if resolved_rows:
-        awbs = [row[0] for row in resolved_rows]
-        events = (
-            await db.execute(
-                select(
-                    TimelineEvent.awb,
-                    TimelineEvent.event_type,
-                    TimelineEvent.created_at,
-                )
-                .where(
-                    TimelineEvent.awb.in_(awbs),
-                    TimelineEvent.event_type.in_(("CONVERSATION_STARTED", "TMS_WRITE_OK")),
-                )
-                .order_by(TimelineEvent.created_at.asc(), TimelineEvent.id.asc())
+                select(Shipment.status, func.count())
+                .where(Shipment.status.in_(RESOLVED_STATUSES))
+                .group_by(Shipment.status)
             )
         ).all()
-        started: dict[str, datetime] = {}
-        wrote: dict[str, datetime] = {}
-        for awb, event_type, ts in events:
-            if ts is None:
-                continue
-            if event_type == "CONVERSATION_STARTED" and awb not in started:
-                started[awb] = ts
-            elif event_type == "TMS_WRITE_OK" and awb not in wrote:
-                wrote[awb] = ts
-        for awb, created_at, updated_at in resolved_rows:
-            duration = None
-            if awb in started and awb in wrote:
-                duration = _seconds_between(started[awb], wrote[awb])
-            if duration is None or duration < 0:
-                duration = _seconds_between(created_at, updated_at)
-            if duration is not None:
-                durations.append(max(0.0, duration))
-
-    avg_seconds = statistics.fmean(durations) if durations else None
-    median_seconds = statistics.median(durations) if durations else None
+        counts = {s: n for s, n in status_rows}
+        resolved = sum(counts.values())
+        rescued = sum(counts.get(s, 0) for s in RESCUED_STATUSES)
+        durations: list[float] = []
+        awbs = [r[0] for r in (
+            await db.execute(
+                select(Shipment.awb).where(Shipment.status.in_(RESOLVED_STATUSES))
+            )
+        ).all()]
+        if awbs:
+            rows = (
+                await db.execute(
+                    select(
+                        TimelineEvent.awb,
+                        func.min(case((TimelineEvent.event_type == "CONVERSATION_STARTED", TimelineEvent.created_at), else_=None)),
+                        func.min(case((TimelineEvent.event_type == "MSG_SENT", TimelineEvent.created_at), else_=None)),
+                        func.min(case((TimelineEvent.event_type == "TMS_WRITE_OK", TimelineEvent.created_at), else_=None)),
+                    )
+                    .where(TimelineEvent.awb.in_(awbs))
+                    .group_by(TimelineEvent.awb)
+                )
+            ).all()
+            for _, started_at, first_msg, wrote_at in rows:
+                secs = _seconds_between(started_at or first_msg, wrote_at)
+                if secs is not None:
+                    durations.append(max(0.0, secs))
+        avg_seconds = statistics.fmean(durations) if durations else None
+        median_seconds = statistics.median(durations) if durations else None
+    # Some AWBs can be resolved by TMS writes without a local conversation
+    # (e.g. eval hooks); use max(contacted, resolved) to keep the ratio <= 100%.
+    denom = max(int(contacted or 0), int(resolved or 0))
+    rescued_pct = round((rescued / denom) * 100, 1) if denom else 0.0
     return {
-        "contacted": contacted,
-        "resolved": resolved,
+        "contacted": int(contacted or 0),
+        "resolved": int(resolved or 0),
         "rescued_pct": f"{rescued_pct:.1f}",
         "avg_time": _fmt_duration(avg_seconds),
         "median_time": _fmt_duration(median_seconds),
     }
+
+
+async def _compute_metrics(db: AsyncSession) -> dict:
+    return await _cached("metrics", 10.0, lambda: _compute_metrics_uncached(db))
+
+
+async def _cached_filter_options(db: AsyncSession) -> tuple[list[str], list[str]]:
+    return await _cached("filter_options", 120.0, lambda: _filter_options(db))
 
 
 # ---- queue -----------------------------------------------------------------
@@ -271,18 +312,18 @@ async def _query_queue(
     if brand:
         filters.append(Shipment.brand_id == brand)
     if q and q.strip():
-        filters.append(Shipment.awb.ilike(f"%{q.strip()}%"))
+        # Prefix match keeps the query index-friendly; exact-ish prefix
+        # search is how the AWB list is actually used.
+        filters.append(Shipment.awb.ilike(f"{q.strip()}%"))
 
-    count_stmt = select(func.count()).select_from(Shipment)
-    list_stmt = select(Shipment)
+    stmt = select(Shipment, func.count().over().label("total"))
     for f in filters:
-        count_stmt = count_stmt.where(f)
-        list_stmt = list_stmt.where(f)
-    total = (await db.execute(count_stmt)).scalar_one()
+        stmt = stmt.where(f)
     rows = (
-        await db.execute(list_stmt.order_by(Shipment.awb.asc()).limit(100))
-    ).scalars().all()
-    return list(rows), int(total)
+        await db.execute(stmt.order_by(Shipment.awb.asc()).limit(100))
+    ).all()
+    total = int(rows[0][1]) if rows else 0
+    return [row[0] for row in rows], total
 
 
 async def _filter_options(db: AsyncSession) -> tuple[list[str], list[str]]:
@@ -373,13 +414,12 @@ async def chat_post_message(
             )
 
         api_key = conv.tms_api_key or os.environ.get("TMS_API_KEY", "")
-        async with _tms_client(request, api_key) as client:
-            writer = IdempotentWriter(client, factory)
+        try:
+            ndr = await get_ndr_cached(request, api_key, conv.awb)
+        except (HTTPException, TMSClientError):
             ndr = None
-            try:
-                ndr = await fetch_ndr(client, conv.awb)
-            except (HTTPException, TMSClientError):
-                ndr = None
+        async with _tms_client(request, api_key) as client:
+            writer = IdempotentWriter(client, db=db, shipment_exists=True)
             await run_turn(
                 db,
                 conv,
@@ -391,6 +431,7 @@ async def chat_post_message(
                 ndr=ndr,
             )
         messages = await _messages(db, conv.id)
+    invalidate_ops_cache()
     return templates.TemplateResponse(
         request, "partials/messages.html", {"messages": messages}
     )
@@ -404,7 +445,7 @@ async def ops_page(request: Request):
     async with _factory(request)() as db:
         metrics = await _compute_metrics(db)
         queue, total = await _query_queue(db, None, None, None, None)
-        reasons, brands = await _filter_options(db)
+        reasons, brands = await _cached_filter_options(db)
     context = {
         "request": request,
         "metrics": metrics,
@@ -488,6 +529,7 @@ async def ops_takeover(awb: str, request: Request):
         )
         await db.commit()
         context = await _detail_context(request, db, awb)
+    invalidate_ops_cache()
     return templates.TemplateResponse(request, "partials/detail.html", context)
 
 
@@ -511,6 +553,7 @@ async def ops_reply(awb: str, request: Request, text: str = Form("")):
             )
             await db.commit()
         messages = await _messages(db, conv.id)
+    invalidate_ops_cache()
     return templates.TemplateResponse(
         request, "partials/messages.html", {"messages": messages}
     )
@@ -546,4 +589,5 @@ async def ops_start_chat(awb: str, request: Request):
             )
             await db.commit()
         context = await _detail_context(request, db, awb)
+    invalidate_ops_cache()
     return templates.TemplateResponse(request, "partials/detail.html", context)

@@ -52,6 +52,7 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.llm = llm
     app.state.tms_transport = tms_transport
+    app.state.ndr_cache = {}
 
     app.include_router(cron_router)
     app.include_router(web_router)

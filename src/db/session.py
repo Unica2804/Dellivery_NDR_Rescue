@@ -11,7 +11,7 @@ import os
 from functools import lru_cache
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from src.db.models import Base
 
@@ -51,7 +51,21 @@ def get_engine(url: str | None = None):
     if url.startswith(("sqlite",)):
         return create_async_engine(url)
     async_url, connect_args = normalize_database_url(url)
-    return create_async_engine(async_url, connect_args=connect_args, poolclass=NullPool)
+    # Long-running web/cron processes reuse pooled connections; set DB_POOL=null
+    # for serverless invocations where connections must not outlive the run.
+    if os.environ.get("DB_POOL", "").strip().lower() == "null":
+        return create_async_engine(async_url, connect_args=connect_args, poolclass=NullPool)
+    return create_async_engine(
+        async_url,
+        connect_args=connect_args,
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=8,
+        max_overflow=8,
+        pool_recycle=180,
+        # pre_ping costs an extra ~0.7s DB round-trip on every checkout
+        # with Neon; recycled connections are invalidated lazily instead.
+        pool_pre_ping=False,
+    )
 
 
 def get_session_factory(url: str | None = None) -> async_sessionmaker[AsyncSession]:
@@ -59,9 +73,18 @@ def get_session_factory(url: str | None = None) -> async_sessionmaker[AsyncSessi
 
 
 async def init_db(url: str | None = None) -> None:
-    """Create all tables if missing (idempotent; no Alembic in the pilot)."""
-    async with get_engine(url).begin() as conn:
+    """Create all tables/indexes if missing (idempotent; no Alembic in the pilot)."""
+    engine = get_engine(url)
+    async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Lightweight in-place migration for databases created before
+        # conversations.state existed (create_all never alters existing tables).
+        if engine.dialect.name == "postgresql":
+            await conn.execute(
+                __import__("sqlalchemy").text(
+                    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS state JSONB"
+                )
+            )
 
 
 async def get_db():

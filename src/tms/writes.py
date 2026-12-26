@@ -13,6 +13,9 @@ Protocol per logical action:
    and stop. Only if the old state remains do we re-send (same key).
 5. Definite 4xx (422 BAD_PINCODE etc.) -> FAILED + timeline, raise.
    Exhausted attempts -> FAILED, raise TMSUnavailableError.
+
+One AsyncSession is reused for the whole write (Neon round-trips are ~0.7s
+each, so opening a new session per timeline event would add seconds).
 """
 
 from __future__ import annotations
@@ -71,14 +74,18 @@ class IdempotentWriter:
     def __init__(
         self,
         client: TMSClient,
-        session_factory: async_sessionmaker[AsyncSession],
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
         *,
+        db: AsyncSession | None = None,
         max_attempts: int = 3,
         base_delay: float = 0.2,
+        shipment_exists: bool = False,
         sleep_fn: Callable[[float], Any] = asyncio.sleep,
     ) -> None:
         self.client = client
         self._factory = session_factory
+        self._db = db
+        self._shipment_exists = shipment_exists
         self.max_attempts = max_attempts
         self.base_delay = base_delay
         self._sleep = sleep_fn
@@ -109,38 +116,54 @@ class IdempotentWriter:
         if action not in ACTIONS:
             raise ValueError(f"unknown action {action!r}")
         key = make_idempotency_key(awb, action, payload)
-        cached = await self._ledger_begin(awb, action, payload, key)
-        if cached is not None:
-            return cached
 
-        last_error: Exception | None = None
-        for attempt in range(1, self.max_attempts + 1):
-            await self._timeline(awb, "TMS_WRITE_ATTEMPT", {"action": action, "attempt": attempt})
-            status: int | None = None
-            body: dict = {}
-            try:
-                status, body = await self._send(awb, action, payload, key)
-            except RETRYABLE_EXCEPTIONS as exc:  # dropped response / timeout
-                last_error = exc
-            if status is not None and 200 <= status < 300:
-                await self._mark(awb, action, key, "SUCCEEDED", body, "TMS_WRITE_OK")
-                return body
-            if status is not None and status < 500 and status != 429:
-                await self._mark(awb, action, key, "FAILED", body, "TMS_WRITE_FAILED")
-                raise TMSClientError(
-                    f"TMS {action} for {awb} -> {status}", status_code=status, body=body
+        async def _run(db: AsyncSession, commit: bool) -> dict:
+            cached = await self._ledger_begin(db, awb, action, payload, key, commit, self._shipment_exists)
+            if cached is not None:
+                return cached
+
+            last_error: Exception | None = None
+            for attempt in range(1, self.max_attempts + 1):
+                await log_timeline_event(
+                    db, awb, "TMS_WRITE_ATTEMPT", "system",
+                    {"action": action, "attempt": attempt}, commit=False,
                 )
-            # Transient (drop / 5xx / 429): read before retrying.
-            verified = await self._verify(awb, action, payload)
-            if verified is not None:
-                await self._mark(
-                    awb, action, key, "SUCCEEDED", verified, "TMS_WRITE_VERIFIED_AFTER_DROP"
-                )
-                return verified
-            if attempt < self.max_attempts:
-                await self._sleep(self.base_delay * (2 ** (attempt - 1)))
-        await self._mark(awb, action, key, "FAILED", {}, "TMS_WRITE_FAILED")
-        raise TMSUnavailableError(f"TMS {action} for {awb} failed after {self.max_attempts} attempts: {last_error}")
+                status: int | None = None
+                body: dict = {}
+                try:
+                    status, body = await self._send(awb, action, payload, key)
+                except RETRYABLE_EXCEPTIONS as exc:  # dropped response / timeout
+                    last_error = exc
+                if status is not None and 200 <= status < 300:
+                    await self._mark(db, awb, action, key, "SUCCEEDED", body, "TMS_WRITE_OK", commit)
+                    return body
+                if status is not None and status < 500 and status != 429:
+                    await self._mark(db, awb, action, key, "FAILED", body, "TMS_WRITE_FAILED", commit)
+                    raise TMSClientError(
+                        f"TMS {action} for {awb} -> {status}", status_code=status, body=body
+                    )
+                # Transient (drop / 5xx / 429): read before retrying.
+                verified = await self._verify(awb, action, payload)
+                if verified is not None:
+                    await self._mark(
+                        db, awb, action, key, "SUCCEEDED", verified,
+                        "TMS_WRITE_VERIFIED_AFTER_DROP", commit,
+                    )
+                    return verified
+                if attempt < self.max_attempts:
+                    await self._sleep(self.base_delay * (2 ** (attempt - 1)))
+            await self._mark(db, awb, action, key, "FAILED", {}, "TMS_WRITE_FAILED", commit)
+            raise TMSUnavailableError(
+                f"TMS {action} for {awb} failed after {self.max_attempts} attempts: {last_error}"
+            )
+
+        if self._db is not None:
+            # Caller owns the transaction and commits once at the end of the turn.
+            return await _run(self._db, commit=False)
+        if self._factory is None:
+            raise ValueError("IdempotentWriter needs session_factory or db")
+        async with self._factory() as db:
+            return await _run(db, commit=True)
 
     async def _send(self, awb, action, payload, key) -> tuple[int, dict]:
         c = self.client
@@ -161,40 +184,37 @@ class IdempotentWriter:
             return None
         return shipment if shipment_matches(action, payload, shipment) else None
 
-    async def _ledger_begin(self, awb, action, payload, key) -> dict | None:
-        """Return cached result if already SUCCEEDED; else ensure PENDING row."""
-        async with self._factory() as db:
-            row = await db.get(TmsWrite, key)
-            if row is not None and row.status == "SUCCEEDED":
-                return row.result or {"status": "SUCCEEDED", "idempotency_key": key}
-            if row is None:
-                db.add(TmsWrite(idempotency_key=key, awb=awb, action=action, payload=payload, status="PENDING"))
-            else:
-                row.status = "PENDING"
-            # Stub shipment so timeline/ledger FKs hold even if ingestion hasn't run.
-            if await db.get(Shipment, awb) is None:
-                db.add(Shipment(awb=awb, status="OPEN"))
+    async def _ledger_begin(self, db, awb, action, payload, key, commit: bool,
+                            shipment_exists: bool) -> dict | None:
+        row = await db.get(TmsWrite, key)
+        if row is not None and row.status == "SUCCEEDED":
+            return row.result or {"status": "SUCCEEDED", "idempotency_key": key}
+        if row is None:
+            db.add(TmsWrite(idempotency_key=key, awb=awb, action=action, payload=payload, status="PENDING"))
+        else:
+            row.status = "PENDING"
+        if not shipment_exists and await db.get(Shipment, awb) is None:
+            db.add(Shipment(awb=awb, status="OPEN"))
+        if commit:
             await db.commit()
-            return None
+        else:
+            await db.flush()
+        return None
 
-    async def _mark(self, awb, action, key, status, result, event_type) -> None:
-        async with self._factory() as db:
-            row = await db.get(TmsWrite, key)
-            if row is not None:
-                row.status = status
-                row.result = result or None
-            local = _LOCAL_STATUS.get(action)
-            if status == "SUCCEEDED" and local:
-                shipment = await db.get(Shipment, awb)
-                if shipment is not None:
-                    shipment.status = local
-            await log_timeline_event(
-                db, awb, event_type, "system",
-                {"action": action, "idempotency_key": key, "result_status": status},
-                commit=False,
-            )
+    async def _mark(self, db, awb, action, key, status, result, event_type, commit: bool) -> None:
+        row = await db.get(TmsWrite, key)
+        if row is not None:
+            row.status = status
+            row.result = result or None
+        local = _LOCAL_STATUS.get(action)
+        if status == "SUCCEEDED" and local:
+            shipment = await db.get(Shipment, awb)
+            if shipment is not None:
+                shipment.status = local
+        await log_timeline_event(
+            db, awb, event_type, "system",
+            {"action": action, "idempotency_key": key, "result_status": status},
+            commit=False,
+        )
+        if commit:
             await db.commit()
-
-    async def _timeline(self, awb, event_type, metadata) -> None:
-        async with self._factory() as db:
-            await log_timeline_event(db, awb, event_type, "system", metadata)

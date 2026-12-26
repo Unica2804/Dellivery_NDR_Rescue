@@ -51,6 +51,9 @@ class Shipment(Base):
         ),
         Index("ix_shipments_status", "status"),
         Index("ix_shipments_failure_reason", "failure_reason"),
+        Index("ix_shipments_status_awb", "status", "awb"),
+        Index("ix_shipments_reason_awb", "failure_reason", "awb"),
+        Index("ix_shipments_brand_awb", "brand_id", "awb"),
     )
 
     awb: Mapped[str] = mapped_column(String, primary_key=True)
@@ -86,6 +89,8 @@ class Conversation(Base):
     channel: Mapped[str] = mapped_column(String, nullable=False, default="web")
     # Per-tenant TMS key for eval-hook conversations (sandbox keys only); never log it.
     tms_api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Stateful pending proposal (action + structured payload) for the adaptive agent.
+    state: Mapped[dict | None] = mapped_column("state", JSONBType, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -117,7 +122,10 @@ class TimelineEvent(Base):
     the attribute is `event_metadata` (SQLAlchemy reserves `metadata`)."""
 
     __tablename__ = "timeline_events"
-    __table_args__ = (Index("ix_timeline_awb_created", "awb", "created_at"),)
+    __table_args__ = (
+        Index("ix_timeline_awb_created", "awb", "created_at"),
+        Index("ix_timeline_event_type_awb", "event_type", "awb"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     awb: Mapped[str] = mapped_column(

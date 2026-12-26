@@ -46,13 +46,13 @@
   <div class="rounded-lg border border-slate-200 bg-white shadow-sm">
     <div class="flex items-center justify-between border-b border-slate-100 px-4 py-2">
       <h3 class="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Conversation</h3>
-      {% if conversation %}<span class="text-[10px] text-slate-400">live · 2s</span>{% endif %}
+      {% if conversation %}<span class="text-[10px] text-slate-400">live · 3s</span>{% endif %}
     </div>
     {% if conversation %}
     <div id="ops-messages"
          class="max-h-80 space-y-1 overflow-y-auto bg-[#ECE5DD] p-3"
          hx-get="/ops/shipments/{{ shipment.awb }}/messages"
-         hx-trigger="every 2s"
+         hx-trigger="every 3s"
          hx-swap="innerHTML">
       {% include "partials/messages.html" %}
     </div>

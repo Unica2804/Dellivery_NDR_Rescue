@@ -421,3 +421,35 @@ async def test_eval_hooks_disabled_by_default(db_factory, monkeypatch):
             json={"awb": tms.ndr["awb"], "tms_api_key": "k"},
         )
         assert r.status_code == 404
+
+
+class FailingLLM:
+    def __init__(self):
+        self.calls = []
+
+    async def complete_turn(self, messages, schema):
+        self.calls.append(messages)
+        raise RuntimeError("LLM unavailable")
+
+
+async def test_llm_failure_falls_back_to_contextual_reply(db_factory, monkeypatch):
+    """A dead LLM must still produce a reason-aware nudge, never a generic dead end."""
+    monkeypatch.setenv("TMS_BASE_URL", "https://tms.test")
+    ndr = dict(BASE_NDR)
+    ndr["awb"] = "AWB_LLM_FAIL"
+    ndr["reason_code"] = "ADDRESS_ISSUE"
+    tms = MockTMS(ndr)
+    app = make_app(db_factory, FailingLLM(), tms)
+    async with await _client(app) as client:
+        conv_id, _ = await _start(client, ndr["awb"])
+        r = await client.post(
+            f"/api/eval/conversations/{conv_id}/messages",
+            json={"text": "Address kharab hai"},
+        )
+        assert r.status_code == 200, r.text
+        reply = r.json()["messages"][0]["text"]
+
+    # Reason-aware fallback for ADDRESS_ISSUE, not the generic fallback.
+    low = reply.lower()
+    assert "pincode" in low or "landmark" in low or "address" in low
+    assert tms.posts("/address") == []
