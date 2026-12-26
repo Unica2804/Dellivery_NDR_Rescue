@@ -84,6 +84,7 @@ FastAPI + Jinja2 + HTMX + Tailwind CDN (no JS build)
   write, reminder and human takeover is logged via one reusable helper
   (`src/db/timeline.py`).
 
+Full architecture with Mermaid diagrams: [`docs/architecture.md`](docs/architecture.md).
 Discovery note: [`docs/discovery.md`](docs/discovery.md) (≤ 2 pages).
 
 ## Setup
