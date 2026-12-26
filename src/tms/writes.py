@@ -189,12 +189,15 @@ class IdempotentWriter:
         row = await db.get(TmsWrite, key)
         if row is not None and row.status == "SUCCEEDED":
             return row.result or {"status": "SUCCEEDED", "idempotency_key": key}
+        # Ensure the parent shipment exists BEFORE adding the ledger row;
+        # otherwise an autoflush on the query would violate the FK on Postgres.
+        if not shipment_exists and await db.get(Shipment, awb) is None:
+            db.add(Shipment(awb=awb, status="OPEN"))
+            await db.flush()
         if row is None:
             db.add(TmsWrite(idempotency_key=key, awb=awb, action=action, payload=payload, status="PENDING"))
         else:
             row.status = "PENDING"
-        if not shipment_exists and await db.get(Shipment, awb) is None:
-            db.add(Shipment(awb=awb, status="OPEN"))
         if commit:
             await db.commit()
         else:

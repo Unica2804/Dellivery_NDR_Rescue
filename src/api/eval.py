@@ -133,6 +133,9 @@ async def start_conversation(req: StartConversationRequest, request: Request):
 
     async with factory() as db:
         shipment = await upsert_shipment(db, ndr)
+        # Flush before inserting a child conversation: Postgres enforces the FK
+        # (SQLite in unit tests does not), and a fresh tenant AWB has no row yet.
+        await db.flush()
         conv = Conversation(awb=req.awb, tms_api_key=req.tms_api_key, channel="web")
         db.add(conv)
         await db.flush()
